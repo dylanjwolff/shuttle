@@ -368,10 +368,7 @@ pub fn interval_at(_start: Instant, period: Duration) -> Interval {
     // least `usize::MAX` times per interval).  To override this behavior, set the
     // environment variable `SHUTTLE_INTERVAL_TICKS` to the number of time each interval
     // should tick.  (Setting this to 0 means intervals never generate ticks.)
-    let count = std::env::var("SHUTTLE_INTERVAL_TICKS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(usize::MAX);
+    let count = shuttle::config().interval_ticks;
     Interval {
         missed_tick_behavior: Default::default(),
         count,
@@ -427,7 +424,7 @@ impl Interval {
     pub fn period(&self) -> Duration {
         use std::sync::atomic::Ordering;
         if !HAS_WARNED.load(Ordering::SeqCst) {
-            if std::env::var("SHUTTLE_SILENCE_WARNINGS").is_err() {
+            if !shuttle_engine::silence_warnings() {
                 tracing::warn!("`period` suggests code dependent on real time, which means that it will behave\n\
                         nondeterministically under Shuttle, meaning that failing schedules would not be replayable.\n\
                         The suggested solution is to have some different handling under Shuttle, by using `cfg(feature = \"shuttle\")`.\n

@@ -1,4 +1,7 @@
-use shuttle_engine::{Config, Runner};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use shuttle_engine::scheduler::Scheduler;
+use shuttle_engine::{config, Config, PortfolioRunner, Runner, SchedulerKind};
 
 #[cfg(feature = "annotation")]
 use crate::AnnotationScheduler;
@@ -7,14 +10,117 @@ use crate::{
     UncontrolledNondeterminismCheckScheduler, UrwRandomScheduler,
 };
 
-/// Run the given function once under a round-robin concurrency scheduler.
-#[doc(hidden)]
-pub fn check<F>(f: F)
+/// Run the given function for `iterations` iterations under the scheduler named by
+/// `config().scheduler`, or a uniformly random (URW) scheduler if it is unset. How the
+/// configuration changes this and the other `check*` functions is described in the `shuttle`
+/// crate's documentation, under "Choosing a scheduler and running a test".
+pub fn check<F>(f: F, iterations: usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let runner = Runner::new(RoundRobinScheduler::new(1), Default::default());
-    runner.run(f);
+    check_with_seed(f, OsRng.next_u64(), iterations);
+}
+
+/// Like [`check`], but the random schedulers (URW, random and PCT, including both of those in a
+/// portfolio) start from `seed`, so a run can be repeated, or the seeds can come from a library
+/// such as proptest. DFS and round-robin don't use a seed, and ignore it.
+pub fn check_with_seed<F>(f: F, seed: u64, iterations: usize)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    check_with_config(f, config().clone(), seed, iterations);
+}
+
+/// Like [`check_with_seed`], but with `config` in place of [`config()`]. For harnesses such as
+/// `shuttle-tokio` that have their own default `Config`, and apply the environment to it with
+/// [`Config::with_env_overrides`].
+#[doc(hidden)]
+pub fn check_with_config<F>(f: F, config: Config, seed: u64, iterations: usize)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    if let Some(path) = &config.trace_file {
+        let path = path.clone();
+        return replay_trace_file(f, &path, config);
+    }
+
+    let iterations = self::iterations(&config, iterations);
+    let depth = config.pct_max_depth.unwrap_or(3);
+    // The `new_from_seed` constructors replace `seed` with `config().random_seed` if it is set.
+    let scheduler: Box<dyn Scheduler + Send> = match config.scheduler.unwrap_or(SchedulerKind::Urw) {
+        SchedulerKind::Portfolio => {
+            let mut runner = PortfolioRunner::new(true, config);
+            runner.add(RandomScheduler::new_from_seed(seed, iterations));
+            runner.add(PctScheduler::new_from_seed(seed, depth, iterations));
+            runner.run(f);
+            return;
+        }
+        SchedulerKind::Random => Box::new(RandomScheduler::new_from_seed(seed, iterations)),
+        SchedulerKind::Pct => Box::new(PctScheduler::new_from_seed(seed, depth, iterations)),
+        // Tests may use `shuttle::rand`, so DFS must allow random data.
+        SchedulerKind::Dfs => Box::new(DfsScheduler::new(Some(iterations), true)),
+        SchedulerKind::RoundRobin => Box::new(RoundRobinScheduler::new(iterations)),
+        SchedulerKind::Urw => Box::new(UrwRandomScheduler::new_from_seed(seed, iterations)),
+    };
+    Runner::new(scheduler, config).run(f);
+}
+
+/// The iteration count to run: as many as possible if `config` has a time limit (which then stops
+/// the run), else `config.iterations`, else `given`.
+fn iterations(config: &Config, given: usize) -> usize {
+    if config.max_time.is_some() {
+        usize::MAX
+    } else {
+        config.iterations.unwrap_or(given)
+    }
+}
+
+/// Check that `function`, which runs the `kind` scheduler, can run under `config`.
+///
+/// # Panics
+///
+/// Panics if `config.scheduler` names a different scheduler, because the test would otherwise
+/// silently run under a scheduler the user didn't ask for.
+fn assert_scheduler_matches(config: &Config, function: &str, kind: SchedulerKind) {
+    // With `trace_file` set, the function replays that schedule and runs no scheduler.
+    if config.trace_file.is_some() {
+        return;
+    }
+    if let Some(chosen) = config.scheduler.filter(|&chosen| chosen != kind) {
+        panic!(
+            "`{function}` runs the `{}` scheduler, but the `scheduler` key \
+             (`SHUTTLE_SCHEDULER` or `shuttle.toml`) asks for `{}`. Unset it, set it to `{}`, or \
+             use `check`, which runs the scheduler it names.",
+            kind.name(),
+            chosen.name(),
+            kind.name(),
+        );
+    }
+}
+
+/// Replay the schedule in `path` (`config.trace_file`) in place of the scheduler.
+fn replay_trace_file<F>(f: F, path: &std::path::Path, mut config: Config)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    // Don't print the schedule on failure; it is already in a file.
+    config.failure_persistence = shuttle_engine::FailurePersistence::None;
+    let scheduler = ReplayScheduler::new_from_file(path).expect("could not read schedule file");
+    Runner::new(scheduler, config).run(f);
+}
+
+/// Run `scheduler` with `config`, or replay `config.trace_file` in its place if it is set.
+fn run<F, S>(f: F, scheduler: S, config: Config)
+where
+    F: Fn() + Send + Sync + 'static,
+    S: Scheduler + 'static,
+{
+    match config.trace_file.clone() {
+        Some(path) => replay_trace_file(f, &path, config),
+        None => {
+            Runner::new(scheduler, config).run(f);
+        }
+    }
 }
 
 /// Run the given function under a *uniformly* random scheduler for some number of iterations.
@@ -23,8 +129,10 @@ pub fn check_urw<F>(f: F, iterations: usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let runner = Runner::new(UrwRandomScheduler::new(iterations), Default::default());
-    runner.run(f);
+    let config = config().clone();
+    assert_scheduler_matches(&config, "check_urw", SchedulerKind::Urw);
+    let iterations = self::iterations(&config, iterations);
+    run(f, UrwRandomScheduler::new(iterations), config);
 }
 
 /// Run the given function under a randomized concurrency scheduler for some number of iterations.
@@ -33,8 +141,10 @@ pub fn check_random<F>(f: F, iterations: usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let runner = Runner::new(RandomScheduler::new(iterations), Default::default());
-    runner.run(f);
+    let config = config().clone();
+    assert_scheduler_matches(&config, "check_random", SchedulerKind::Random);
+    let iterations = self::iterations(&config, iterations);
+    run(f, RandomScheduler::new(iterations), config);
 }
 
 /// Run function `f` using `RandomScheduler` initialized with the provided `seed` for the given
@@ -46,9 +156,11 @@ pub fn check_random_with_seed<F>(f: F, seed: u64, iterations: usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let scheduler = RandomScheduler::new_from_seed(seed, iterations);
-    let runner = Runner::new(scheduler, Default::default());
-    runner.run(f);
+    let config = config().clone();
+    assert_scheduler_matches(&config, "check_random_with_seed", SchedulerKind::Random);
+    let iterations = self::iterations(&config, iterations);
+    // `new_from_seed` replaces `seed` with the `random_seed` setting if it is set.
+    run(f, RandomScheduler::new_from_seed(seed, iterations), config);
 }
 
 /// Run the given function under a PCT concurrency scheduler for some number of iterations at the
@@ -57,9 +169,11 @@ pub fn check_pct<F>(f: F, iterations: usize, depth: usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let scheduler = PctScheduler::new(depth, iterations);
-    let runner = Runner::new(scheduler, Default::default());
-    runner.run(f);
+    let config = config().clone();
+    assert_scheduler_matches(&config, "check_pct", SchedulerKind::Pct);
+    let iterations = self::iterations(&config, iterations);
+    let depth = config.pct_max_depth.unwrap_or(depth);
+    run(f, PctScheduler::new(depth, iterations), config);
 }
 
 /// Run the given function under a depth-first-search scheduler until all interleavings have been
@@ -68,9 +182,13 @@ pub fn check_dfs<F>(f: F, max_iterations: Option<usize>)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let scheduler = DfsScheduler::new(max_iterations, false);
-    let runner = Runner::new(scheduler, Default::default());
-    runner.run(f);
+    let config = config().clone();
+    assert_scheduler_matches(&config, "check_dfs", SchedulerKind::Dfs);
+    run(
+        f,
+        DfsScheduler::new(config.iterations.or(max_iterations), false),
+        config,
+    );
 }
 
 /// Run the given function under a scheduler that checks whether the function
@@ -80,9 +198,11 @@ pub fn check_uncontrolled_nondeterminism<F>(f: F, max_iterations: usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
+    let config = config().clone();
+    assert_scheduler_matches(&config, "check_uncontrolled_nondeterminism", SchedulerKind::Random);
+    let max_iterations = iterations(&config, max_iterations);
     let scheduler = UncontrolledNondeterminismCheckScheduler::new(RandomScheduler::new(max_iterations));
-    let runner = Runner::new(scheduler, Config::default());
-    runner.run(f);
+    run(f, scheduler, config);
 }
 
 /// Run the given function according to a given encoded schedule, usually produced as the output of

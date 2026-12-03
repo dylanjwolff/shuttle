@@ -170,6 +170,24 @@
 //!   testing is intractable for all but the very simplest programs, and so using this scheduler is
 //!   not recommended, but it can be useful to thoroughly test small concurrency primitives. The DFS
 //!   scheduler can be configured with a bound on the depth of schedules to explore.
+//! - [`check`] and [`check_with_seed`] run a test under the scheduler named by the `scheduler` key
+//!   of the configuration (the `SHUTTLE_SCHEDULER` environment variable or `scheduler` in
+//!   `shuttle.toml`), a uniformly random (URW) scheduler by default, so the scheduler can be
+//!   changed without a code change.
+//!
+//! All of these methods run with [`config()`], which reads `SHUTTLE_*` environment variables and a
+//! `shuttle.toml` file (see [`Config`]), so they can be changed without a code change:
+//! - `iterations` replaces the number of executions given in code. For [`check`], this bound
+//!   applies to DFS too, so a DFS run stops after that many executions.
+//! - `timeout_secs` runs as many executions as fit in that time instead.
+//! - `pct_max_depth` replaces the PCT depth given in code (3 for [`check`]).
+//! - `random_seed` replaces the seed given in code, and seeds the random schedulers otherwise.
+//! - `trace_file` replays that schedule instead of exploring.
+//! - The other keys, such as `max_steps`, set the rest of the [`Config`] the methods run with.
+//!
+//! If the `scheduler` key names a different scheduler than the one a `check_*` method runs, the
+//! method panics rather than silently run an unexpected scheduler. With `trace_file` set, nothing
+//! is explored, so then the `scheduler` key doesn't matter.
 //!
 //! When these convenience methods do not provide enough control, Shuttle provides a [`Runner`]
 //! object for executing a test. A runner is constructed from a chosen [scheduler], and
@@ -198,7 +216,7 @@ pub(crate) use shuttle_engine::runtime;
 
 // Re-export public types from shuttle-engine
 pub use shuttle_engine::{
-    Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, PortfolioRunner, Runner,
+    config, Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, PortfolioRunner, Runner, SchedulerKind,
     UngracefulShutdownConfig,
 };
 
@@ -211,8 +229,11 @@ pub(crate) use shuttle_engine::silence_warnings;
 // Re-export check/replay functions from shuttle-schedulers
 pub use shuttle_schedulers::{
     check, check_dfs, check_pct, check_random, check_random_with_seed, check_uncontrolled_nondeterminism, check_urw,
-    replay, replay_from_file,
+    check_with_seed, replay, replay_from_file,
 };
+
+#[doc(hidden)]
+pub use shuttle_schedulers::check_with_config;
 
 #[cfg(feature = "annotation")]
 pub use shuttle_schedulers::annotate_replay;
