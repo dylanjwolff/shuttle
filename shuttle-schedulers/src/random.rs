@@ -7,6 +7,7 @@ use shuttle_engine::scheduler::data::random::RandomDataSource;
 use shuttle_engine::scheduler::data::DataSource;
 use shuttle_engine::scheduler::{Schedule, Scheduler};
 use shuttle_engine::seed_from_env;
+use shuttle_engine::ShuttleConfig;
 
 /// A scheduler that randomly chooses a runnable task at each context switch.
 ///
@@ -75,6 +76,13 @@ impl RandomScheduler {
 }
 
 impl Scheduler for RandomScheduler {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::new_from_seed(
+            config.random_seed.unwrap_or_else(|| OsRng.next_u64()),
+            config.iterations.unwrap_or(usize::MAX),
+        )
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         if self.iterations >= self.max_iterations {
             self.current_seed.clear();
@@ -82,7 +90,7 @@ impl Scheduler for RandomScheduler {
         } else {
             self.iterations += 1;
             let seed = self.data_source.reinitialize();
-            if let Ok(path) = std::env::var("SHUTTLE_ALWAYS_PERSIST_SEED") {
+            if let Some(path) = &shuttle_engine::config().always_persist_seed {
                 std::fs::write(path, seed.to_string()).expect("Failed to write seed to file");
             }
             self.rng = Pcg64Mcg::seed_from_u64(seed);
