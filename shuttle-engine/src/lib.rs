@@ -12,8 +12,8 @@ pub mod sync_types;
 pub mod thread_support;
 
 pub use config::{
-    config, Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, SchedulerKind,
-    UngracefulShutdownConfig, UNGRACEFUL_SHUTDOWN_CONFIG,
+    config, Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, UngracefulShutdownConfig,
+    UNGRACEFUL_SHUTDOWN_CONFIG,
 };
 pub use runtime::runner::{PortfolioRunner, Runner};
 pub use sync_types::{ResourceSignature, ResourceType};

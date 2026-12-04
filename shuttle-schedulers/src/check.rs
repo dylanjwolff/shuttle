@@ -1,7 +1,7 @@
 use rand::rngs::OsRng;
 use rand::RngCore;
 use shuttle_engine::scheduler::Scheduler;
-use shuttle_engine::{config, Config, PortfolioRunner, Runner, SchedulerKind};
+use shuttle_engine::{config, Config, PortfolioRunner, Runner};
 
 #[cfg(feature = "annotation")]
 use crate::AnnotationScheduler;
@@ -47,20 +47,26 @@ where
     let iterations = self::iterations(&config, iterations);
     let depth = config.pct_max_depth.unwrap_or(3);
     // The `new_from_seed` constructors replace `seed` with `config().random_seed` if it is set.
-    let scheduler: Box<dyn Scheduler + Send> = match config.scheduler.unwrap_or(SchedulerKind::Urw) {
-        SchedulerKind::Portfolio => {
-            let mut runner = PortfolioRunner::new(true, config);
-            runner.add(RandomScheduler::new_from_seed(seed, iterations));
-            runner.add(PctScheduler::new_from_seed(seed, depth, iterations));
-            runner.run(f);
-            return;
-        }
-        SchedulerKind::Random => Box::new(RandomScheduler::new_from_seed(seed, iterations)),
-        SchedulerKind::Pct => Box::new(PctScheduler::new_from_seed(seed, depth, iterations)),
+    // Names are matched in lowercase, so the documented `SHUTTLE_SCHEDULER=PCT` works too.
+    let name = config.scheduler.as_deref().unwrap_or("urw").to_ascii_lowercase();
+    if name == "portfolio" {
+        let mut runner = PortfolioRunner::new(true, config);
+        runner.add(RandomScheduler::new_from_seed(seed, iterations));
+        runner.add(PctScheduler::new_from_seed(seed, depth, iterations));
+        runner.run(f);
+        return;
+    }
+    let scheduler: Box<dyn Scheduler + Send> = match name.as_str() {
+        "urw" => Box::new(UrwRandomScheduler::new_from_seed(seed, iterations)),
+        "random" => Box::new(RandomScheduler::new_from_seed(seed, iterations)),
+        "pct" => Box::new(PctScheduler::new_from_seed(seed, depth, iterations)),
         // Tests may use `shuttle::rand`, so DFS must allow random data.
-        SchedulerKind::Dfs => Box::new(DfsScheduler::new(Some(iterations), true)),
-        SchedulerKind::RoundRobin => Box::new(RoundRobinScheduler::new(iterations)),
-        SchedulerKind::Urw => Box::new(UrwRandomScheduler::new_from_seed(seed, iterations)),
+        "dfs" => Box::new(DfsScheduler::new(Some(iterations), true)),
+        "round_robin" => Box::new(RoundRobinScheduler::new(iterations)),
+        _ => match crate::registry::find(&name) {
+            Some(custom) => (custom.build)(&config, seed, iterations),
+            None => panic!("unknown scheduler {name:?}"),
+        },
     };
     Runner::new(scheduler, config).run(f);
 }
@@ -81,19 +87,21 @@ fn iterations(config: &Config, given: usize) -> usize {
 ///
 /// Panics if `config.scheduler` names a different scheduler, because the test would otherwise
 /// silently run under a scheduler the user didn't ask for.
-fn assert_scheduler_matches(config: &Config, function: &str, kind: SchedulerKind) {
+fn assert_scheduler_matches(config: &Config, function: &str, kind: &str) {
     // With `trace_file` set, the function replays that schedule and runs no scheduler.
     if config.trace_file.is_some() {
         return;
     }
-    if let Some(chosen) = config.scheduler.filter(|&chosen| chosen != kind) {
+    if let Some(chosen) = config
+        .scheduler
+        .as_deref()
+        .filter(|chosen| !chosen.eq_ignore_ascii_case(kind))
+    {
         panic!(
             "`{function}` runs the `{}` scheduler, but the `scheduler` key \
              (`SHUTTLE_SCHEDULER` or `shuttle.toml`) asks for `{}`. Unset it, set it to `{}`, or \
              use `check`, which runs the scheduler it names.",
-            kind.name(),
-            chosen.name(),
-            kind.name(),
+            kind, chosen, kind,
         );
     }
 }
@@ -130,7 +138,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     let config = config().clone();
-    assert_scheduler_matches(&config, "check_urw", SchedulerKind::Urw);
+    assert_scheduler_matches(&config, "check_urw", "urw");
     let iterations = self::iterations(&config, iterations);
     run(f, UrwRandomScheduler::new(iterations), config);
 }
@@ -142,7 +150,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     let config = config().clone();
-    assert_scheduler_matches(&config, "check_random", SchedulerKind::Random);
+    assert_scheduler_matches(&config, "check_random", "random");
     let iterations = self::iterations(&config, iterations);
     run(f, RandomScheduler::new(iterations), config);
 }
@@ -157,7 +165,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     let config = config().clone();
-    assert_scheduler_matches(&config, "check_random_with_seed", SchedulerKind::Random);
+    assert_scheduler_matches(&config, "check_random_with_seed", "random");
     let iterations = self::iterations(&config, iterations);
     // `new_from_seed` replaces `seed` with the `random_seed` setting if it is set.
     run(f, RandomScheduler::new_from_seed(seed, iterations), config);
@@ -170,7 +178,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     let config = config().clone();
-    assert_scheduler_matches(&config, "check_pct", SchedulerKind::Pct);
+    assert_scheduler_matches(&config, "check_pct", "pct");
     let iterations = self::iterations(&config, iterations);
     let depth = config.pct_max_depth.unwrap_or(depth);
     run(f, PctScheduler::new(depth, iterations), config);
@@ -183,7 +191,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     let config = config().clone();
-    assert_scheduler_matches(&config, "check_dfs", SchedulerKind::Dfs);
+    assert_scheduler_matches(&config, "check_dfs", "dfs");
     run(
         f,
         DfsScheduler::new(config.iterations.or(max_iterations), false),
@@ -199,7 +207,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     let config = config().clone();
-    assert_scheduler_matches(&config, "check_uncontrolled_nondeterminism", SchedulerKind::Random);
+    assert_scheduler_matches(&config, "check_uncontrolled_nondeterminism", "random");
     let max_iterations = iterations(&config, max_iterations);
     let scheduler = UncontrolledNondeterminismCheckScheduler::new(RandomScheduler::new(max_iterations));
     run(f, scheduler, config);

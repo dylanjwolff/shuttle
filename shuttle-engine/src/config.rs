@@ -128,9 +128,12 @@ pub struct Config {
     /// For the `check` functions: the number of iterations, replacing the count given in code.
     pub iterations: Option<usize>,
 
-    /// For `check`: the scheduler to run, URW if unset. The other `check_*` functions panic if it
-    /// names a different scheduler than theirs, unless `trace_file` is set.
-    pub scheduler: Option<SchedulerKind>,
+    /// For `check`: the name of the scheduler to run, `urw` if unset. The built-in ones are `urw`,
+    /// `random`, `pct`, `dfs`, `round_robin` and `portfolio` (which runs `random` and `pct` in
+    /// parallel); others can be registered as a `shuttle::scheduler::CustomScheduler`. Names are
+    /// matched in any case. The other `check_*` functions panic if it names a different scheduler
+    /// than theirs, unless `trace_file` is set.
+    pub scheduler: Option<String>,
 
     /// For the `check` functions: the depth for the PCT scheduler, replacing the depth given in
     /// code (3 for `check`).
@@ -146,6 +149,10 @@ pub struct Config {
     /// For `shuttle-tokio`: the maximum number of ticks a `tokio::time::Interval` produces,
     /// unlimited (`usize::MAX`) by default.
     pub interval_ticks: usize,
+
+    /// The keys Shuttle doesn't know, for custom schedulers to read with [`Config::get`].
+    #[serde(flatten, skip_serializing)]
+    extra: std::collections::HashMap<String, ::config::Value>,
 }
 
 std::thread_local! {
@@ -256,7 +263,25 @@ impl Config {
             trace_file: None,
             hide_trace: false,
             interval_ticks: usize::MAX,
+            extra: Default::default(),
         }
+    }
+
+    /// The value of `key`, a key Shuttle doesn't use itself, converted to `T`. This is how a custom
+    /// scheduler reads its own settings: `[my_scheduler]` with `depth = 3` in `shuttle.toml`, or
+    /// `SHUTTLE_MY_SCHEDULER__DEPTH=3`, is `get::<MyArgs>("my_scheduler")`. `None` if `key` isn't
+    /// set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value of `key` can't be converted to `T`.
+    pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let value = self.extra.get(key)?.clone();
+        Some(
+            value
+                .try_deserialize()
+                .unwrap_or_else(|err| panic!("invalid Shuttle configuration for `{key}`: {err}")),
+        )
     }
 
     /// This configuration with the keys set in the settings file and in `SHUTTLE_*` environment
@@ -426,45 +451,6 @@ impl<'de> Deserialize<'de> for MaxSteps {
     }
 }
 
-/// Which scheduler the `check` functions run.
-///
-/// There is a variant for each scheduler in `shuttle-schedulers` that explores schedules on its
-/// own. These have none: `ReplayScheduler`, because it needs a schedule (set `trace_file`), and
-/// `AnnotationScheduler` and `UncontrolledNondeterminismCheckScheduler`, which wrap another scheduler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SchedulerKind {
-    /// `RandomScheduler`
-    #[serde(alias = "RANDOM")]
-    Random,
-    /// `PctScheduler`
-    #[serde(alias = "PCT")]
-    Pct,
-    /// `DfsScheduler`
-    Dfs,
-    /// `RoundRobinScheduler`
-    RoundRobin,
-    /// `UrwRandomScheduler`
-    Urw,
-    /// A `PortfolioRunner` that runs a `RandomScheduler` and a `PctScheduler`
-    #[serde(alias = "PORTFOLIO")]
-    Portfolio,
-}
-
-impl SchedulerKind {
-    /// The name of this scheduler in the `scheduler` key.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Random => "random",
-            Self::Pct => "pct",
-            Self::Dfs => "dfs",
-            Self::RoundRobin => "round_robin",
-            Self::Urw => "urw",
-            Self::Portfolio => "portfolio",
-        }
-    }
-}
-
 /// Prefix for every Shuttle environment variable.
 const ENV_PREFIX: &str = "SHUTTLE";
 
@@ -500,6 +486,8 @@ fn merged(
         .add_source(
             ::config::Environment::with_prefix(ENV_PREFIX)
                 .prefix_separator("_")
+                // `SHUTTLE_MY_SCHEDULER__DEPTH` is `my_scheduler.depth`, for keys read with `get`.
+                .separator("__")
                 .ignore_empty(true)
                 .source(env),
         )
@@ -546,7 +534,7 @@ mod tests {
         base.failure_persistence = FailurePersistence::File(Some("/code".into()));
         base.max_time = Some(Duration::from_millis(1500));
         base.random_seed = Some(u64::MAX);
-        base.scheduler = Some(SchedulerKind::RoundRobin);
+        base.scheduler = Some("round_robin".into());
         base.ungraceful_shutdown_config.continuation_function_behavior = ContinuationFunctionBehavior::Drop;
         let config = with_env(base, &[]).unwrap();
         assert_eq!(config.max_steps, MaxSteps::FailAfter(10_000_000));
@@ -556,7 +544,7 @@ mod tests {
         );
         assert_eq!(config.max_time, Some(Duration::from_millis(1500)));
         assert_eq!(config.random_seed, Some(u64::MAX));
-        assert_eq!(config.scheduler, Some(SchedulerKind::RoundRobin));
+        assert_eq!(config.scheduler.as_deref(), Some("round_robin"));
         assert!(!config.ungraceful_shutdown_config.continuation_function_behavior.leaks());
         assert_eq!(config.stack_size, Config::new().stack_size);
     }
@@ -581,7 +569,7 @@ mod tests {
         assert_eq!(config.max_steps, MaxSteps::ContinueAfter(10));
         assert!(config.silence_warnings);
         assert!(config.hide_trace);
-        assert_eq!(config.scheduler, Some(SchedulerKind::Pct));
+        assert_eq!(config.scheduler.as_deref(), Some("PCT"));
         assert_eq!(config.iterations, Some(20));
         assert_eq!(config.max_time, Some(Duration::from_millis(500)));
         assert_eq!(config.random_seed, Some(u64::MAX));

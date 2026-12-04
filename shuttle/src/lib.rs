@@ -216,7 +216,7 @@ pub(crate) use shuttle_engine::runtime;
 
 // Re-export public types from shuttle-engine
 pub use shuttle_engine::{
-    config, Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, PortfolioRunner, Runner, SchedulerKind,
+    config, Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, PortfolioRunner, Runner,
     UngracefulShutdownConfig,
 };
 
@@ -227,6 +227,8 @@ pub use shuttle_engine::{ANNOTATION_FILE, CAPTURE_BACKTRACE, SILENCE_WARNINGS};
 pub(crate) use shuttle_engine::silence_warnings;
 
 // Re-export check/replay functions from shuttle-schedulers
+// For registering a `scheduler::CustomScheduler` with `shuttle::inventory::submit!`.
+pub use shuttle_schedulers::inventory;
 pub use shuttle_schedulers::{
     check, check_dfs, check_pct, check_random, check_random_with_seed, check_uncontrolled_nondeterminism, check_urw,
     check_with_seed, replay, replay_from_file,

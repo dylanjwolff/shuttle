@@ -32,6 +32,8 @@ const-siphasher = "1.0.2"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
+# For the settings type in examples/custom_scheduler.rs
+serde = { version = "1.0", features = ["derive"] }
 futures = "0.3.15"
 proptest = "1.0.0"
 proptest-derive = "0.5.0"
