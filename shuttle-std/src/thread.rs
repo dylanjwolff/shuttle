@@ -1,5 +1,6 @@
 //! Shuttle's implementation of [`std::thread`].
 
+use crate::timed_wait::WaitTimer;
 use shuttle_engine::runtime::execution::ExecutionState;
 use shuttle_engine::runtime::task::TaskId;
 use shuttle_engine::runtime::thread;
@@ -435,11 +436,22 @@ pub fn park() {
 /// Blocks unless or until the current thread's token is made available or the specified duration
 /// has been reached (may wake spuriously).
 ///
-/// Note that this ignores `dur` and Shuttle's time model, so it behaves identically to `park`. In
-/// particular, Shuttle does not assume that the timeout will ever fire, so if all threads are blocked
-/// in a call to `park_timeout` it will be treated as a deadlock.
-pub fn park_timeout(_dur: Duration) {
-    park();
+/// The timeout follows Shuttle's time model: the park ends once the model's clock has moved `dur`
+/// past its start, which under the default time model happens only when no other thread can run, or
+/// on [`advance`](shuttle_engine::time::advance). Unlike `park`, Shuttle doesn't explore spurious
+/// wakeups of a park with a timeout.
+pub fn park_timeout(dur: Duration) {
+    let timer = WaitTimer::start(dur);
+    if timer.expired() {
+        // A zero `dur`, or a park during teardown: return at once, as a spurious wakeup may.
+        return;
+    }
+    let switch = ExecutionState::with(|s| s.current_mut().park_sleeping());
+    // As in `park`.
+    if switch {
+        ExecutionState::request_yield();
+        thread::switch();
+    }
 }
 
 /// Thread factory, which can be used in order to configure the properties of a new thread.

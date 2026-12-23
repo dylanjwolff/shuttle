@@ -471,8 +471,7 @@ fn producer_consumer_random() {
 
 #[test]
 fn notify_one_timeout() {
-    // TODO we don't currently implement timeouts in `wait_timeout`, so this test is identical
-    // TODO to `notify_one`.
+    // The waiter can't time out: under the default time model, its timer fires only once no thread can run.
     check_dfs(
         || {
             let lock = Arc::new(Mutex::new(false));
@@ -499,8 +498,7 @@ fn notify_one_timeout() {
 
 #[test]
 fn notify_one_while_timeout() {
-    // TODO we don't currently implement timeouts in `wait_timeout`, so this test is identical
-    // TODO to `notify_one_while`.
+    // As in `notify_one_timeout`, the waiter can't time out.
     check_dfs(
         || {
             let lock = Arc::new(Mutex::new(false));
@@ -525,4 +523,209 @@ fn notify_one_while_timeout() {
         },
         None,
     )
+}
+
+/// `wait_timeout` and `wait_timeout_while` time out under Shuttle's time model.
+mod timeout {
+    use super::*;
+    use shuttle::scheduler::RandomScheduler;
+    use shuttle::time::constant_stepped::ConstantSteppedTimeModel;
+    use shuttle::time::{get_time_model, Instant};
+    use shuttle::{future, Config, Runner};
+    use std::sync::atomic::AtomicBool;
+    use std::task::Poll;
+    use test_log::test;
+
+    /// Whether any timer is still registered with the time model.
+    fn timer_registered() -> bool {
+        get_time_model().borrow_mut().advance_to_next_deadline()
+    }
+
+    #[test]
+    fn times_out_when_nobody_notifies() {
+        check_dfs(
+            || {
+                let lock = Mutex::new(());
+                let cond = Condvar::new();
+                let start = Instant::now();
+                let (_guard, result) = cond
+                    .wait_timeout(lock.lock().unwrap(), Duration::from_millis(10))
+                    .unwrap();
+                assert!(result.timed_out());
+                assert_eq!(start.elapsed(), Duration::from_millis(10));
+                assert!(!timer_registered());
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn zero_duration_times_out_at_once() {
+        check_dfs(
+            || {
+                let lock = Mutex::new(());
+                let cond = Condvar::new();
+                let start = Instant::now();
+                let (_guard, result) = cond.wait_timeout(lock.lock().unwrap(), Duration::ZERO).unwrap();
+                assert!(result.timed_out());
+                assert_eq!(start.elapsed(), Duration::ZERO);
+            },
+            None,
+        )
+    }
+
+    /// A notification that arrives before the timer fires ends the wait, and releases the timer.
+    #[test]
+    fn notification_before_the_deadline_wins() {
+        check_dfs(
+            || {
+                let lock = Arc::new(Mutex::new(false));
+                let cond = Arc::new(Condvar::new());
+                let waiter = {
+                    let (lock, cond) = (lock.clone(), cond.clone());
+                    thread::spawn(move || {
+                        let mut guard = lock.lock().unwrap();
+                        while !*guard {
+                            let (next, result) = cond.wait_timeout(guard, Duration::from_secs(10)).unwrap();
+                            assert!(!result.timed_out());
+                            guard = next;
+                        }
+                        assert!(!timer_registered());
+                    })
+                };
+                *lock.lock().unwrap() = true;
+                cond.notify_one();
+                waiter.join().unwrap();
+            },
+            None,
+        )
+    }
+
+    /// A notifier that sleeps past the waiter's deadline fires the waiter's timer. Whether the waiter then sees the
+    /// timeout or the notification depends on the schedule, and Shuttle explores both.
+    #[test]
+    fn sleeping_notifier_races_the_timeout() {
+        let outcomes = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let seen = outcomes.clone();
+        check_dfs(
+            move || {
+                let lock = Arc::new(Mutex::new(false));
+                let cond = Arc::new(Condvar::new());
+                let waiter = {
+                    let (lock, cond) = (lock.clone(), cond.clone());
+                    thread::spawn(move || {
+                        let start = Instant::now();
+                        let (guard, result) = cond
+                            .wait_timeout_while(lock.lock().unwrap(), Duration::from_millis(10), |done| !*done)
+                            .unwrap();
+                        // `wait_timeout_while` reports a timeout only if the condition still holds.
+                        assert_eq!(result.timed_out(), !*guard);
+                        if result.timed_out() {
+                            assert!(start.elapsed() >= Duration::from_millis(10));
+                        }
+                        result.timed_out()
+                    })
+                };
+                thread::sleep(Duration::from_millis(20));
+                *lock.lock().unwrap() = true;
+                cond.notify_one();
+                seen.lock().unwrap().insert(waiter.join().unwrap());
+            },
+            None,
+        );
+        assert_eq!(*outcomes.lock().unwrap(), [false, true].into());
+    }
+
+    /// Of two waiters and one `notify_one`, one gets the notification and the other times out.
+    #[test]
+    fn one_notification_for_two_timed_waiters() {
+        // Random rather than DFS, which never leaves the spin loop below.
+        check_random(
+            || {
+                let lock = Arc::new(Mutex::new(0));
+                let cond = Arc::new(Condvar::new());
+                let waiters = (0..2)
+                    .map(|_| {
+                        let (lock, cond) = (lock.clone(), cond.clone());
+                        thread::spawn(move || {
+                            let mut guard = lock.lock().unwrap();
+                            *guard += 1;
+                            let (_guard, result) = cond.wait_timeout(guard, Duration::from_millis(10)).unwrap();
+                            result.timed_out()
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                // Notify once both are waiting.
+                while *lock.lock().unwrap() < 2 {
+                    thread::yield_now();
+                }
+                cond.notify_one();
+                let timed_out = waiters.into_iter().map(|w| w.join().unwrap()).filter(|&t| t).count();
+                assert_eq!(timed_out, 1);
+            },
+            1000,
+        )
+    }
+
+    #[test]
+    fn wait_timeout_while_times_out_while_the_condition_holds() {
+        check_dfs(
+            || {
+                let lock = Mutex::new(false);
+                let cond = Condvar::new();
+                let start = Instant::now();
+                let (guard, result) = cond
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_millis(10), |done| !*done)
+                    .unwrap();
+                assert!(result.timed_out());
+                assert!(!*guard);
+                assert_eq!(start.elapsed(), Duration::from_millis(10));
+            },
+            None,
+        )
+    }
+
+    /// Under a stepped time model, the timeout fires even while another thread keeps running.
+    #[test]
+    fn times_out_while_another_thread_spins_under_a_stepped_model() {
+        let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_millis(1));
+        Runner::new_with_time_model(RandomScheduler::new(10), time_model, Config::new()).run(|| {
+            let done = Arc::new(AtomicBool::new(false));
+            let spinner = {
+                let done = done.clone();
+                thread::spawn(move || {
+                    while !done.load(Ordering::SeqCst) {
+                        thread::yield_now();
+                    }
+                })
+            };
+            let lock = Mutex::new(());
+            let cond = Condvar::new();
+            let (_guard, result) = cond
+                .wait_timeout(lock.lock().unwrap(), Duration::from_millis(10))
+                .unwrap();
+            assert!(result.timed_out());
+            done.store(true, Ordering::SeqCst);
+            spinner.join().unwrap();
+        });
+    }
+
+    /// A timed wait in the poll of a future, inside `block_on`, also times out.
+    #[test]
+    fn times_out_inside_a_poll() {
+        check_dfs(
+            || {
+                future::block_on(std::future::poll_fn(|_| {
+                    let lock = Mutex::new(());
+                    let cond = Condvar::new();
+                    let (_guard, result) = cond
+                        .wait_timeout(lock.lock().unwrap(), Duration::from_millis(10))
+                        .unwrap();
+                    assert!(result.timed_out());
+                    Poll::Ready(())
+                }))
+            },
+            None,
+        )
+    }
 }

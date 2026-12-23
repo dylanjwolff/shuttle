@@ -1,6 +1,7 @@
 //! Multi-producer, single-consumer FIFO queue communication primitives.
 
 use crate::sync::{ResourceSignature, ResourceType};
+use crate::timed_wait::WaitTimer;
 use shuttle_engine::runtime::execution::ExecutionState;
 use shuttle_engine::runtime::task::clock::VectorClock;
 use shuttle_engine::runtime::task::{TaskId, DEFAULT_INLINE_TASKS};
@@ -305,14 +306,22 @@ impl<T> Channel<T> {
     }
 
     fn recv(&self) -> Result<T, RecvError> {
-        self.recv_internal(true).map_err(|e| match e {
+        self.recv_internal(true, None).map_err(|e| match e {
             TryRecvError::Disconnected => RecvError,
             TryRecvError::Empty => unreachable!(),
         })
     }
 
     fn try_recv(&self) -> Result<T, TryRecvError> {
-        self.recv_internal(false)
+        self.recv_internal(false, None)
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        self.recv_internal(true, Some(WaitTimer::start(timeout)))
+            .map_err(|e| match e {
+                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                TryRecvError::Empty => RecvTimeoutError::Timeout,
+            })
     }
 
     fn receiver_must_block(&self, state: &ChannelState<T>) -> bool {
@@ -322,7 +331,9 @@ impl<T> Channel<T> {
         state.messages.is_empty() || !state.waiting_receivers.is_empty()
     }
 
-    fn recv_internal(&self, can_block: bool) -> Result<T, TryRecvError> {
+    /// Receives a message, blocking if `can_block` until one arrives. With a `timer`, a blocking receive also ends when
+    /// the timer expires first, with `TryRecvError::Empty`, which only `try_recv` returns otherwise.
+    fn recv_internal(&self, can_block: bool, timer: Option<WaitTimer>) -> Result<T, TryRecvError> {
         // Because channels are always fair wrt. waiting receivers (waiting receivers is an *ordered* list),
         // blocking receives do not commute thus must always provide a switch before blocking
         thread::switch();
@@ -381,15 +392,39 @@ impl<T> Channel<T> {
                 me,
                 self,
             );
-            ExecutionState::with(|s| s.current_mut().block(false));
             drop(state);
 
             // As for a blocked sender.
             let stop_waiting_on_unwind = StopWaitingOnUnwind(self, me, Waiter::Receiver);
-            thread::switch();
+            // Wait until a message is ours, or the senders are gone, or, in a timed wait, the timer expires. A
+            // message wins if both have happened.
+            let timed_out = loop {
+                match &timer {
+                    Some(timer) => {
+                        if timer.expired() {
+                            break true;
+                        }
+                        // Anything may wake a sleeping thread, so it checks again why it woke.
+                        timer.sleep();
+                    }
+                    None => ExecutionState::with(|s| s.current_mut().block(false)),
+                }
+                thread::switch();
+                let state = self.state.borrow();
+                let message_is_mine = !state.messages.is_empty() && state.waiting_receivers.first() == Some(&me);
+                let disconnected = state.messages.is_empty() && state.known_senders == 0;
+                if timer.is_none() || message_is_mine || disconnected {
+                    break false;
+                }
+            };
             std::mem::forget(stop_waiting_on_unwind);
 
             state = self.state.borrow_mut();
+            if timed_out {
+                trace!(state = ?state, "receiver {:?} timed out on channel {:p}", me, self);
+                state.waiting_receivers.retain(|t| *t != me);
+                return Err(TryRecvError::Empty);
+            }
             trace!(
                 state = ?state,
                 "unblocked receiver {:?} on channel {:p}",
@@ -477,9 +512,12 @@ impl<T> Receiver<T> {
 
     /// Attempts to wait for a value on this receiver, returning an error if the
     /// corresponding channel has hung up, or if it waits more than timeout.
-    pub fn recv_timeout(&self, _timeout: Duration) -> Result<T, RecvTimeoutError> {
-        // TODO support the timeout case -- this method never times out
-        self.inner.recv().map_err(|_| RecvTimeoutError::Disconnected)
+    ///
+    /// The timeout follows Shuttle's time model: the receive times out once the model's clock has moved `timeout` past
+    /// its start, which under the default time model happens only when no other thread can run, or on
+    /// [`advance`](shuttle_engine::time::advance). If a message has also arrived by then, it wins.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        self.inner.recv_timeout(timeout)
     }
 
     /// Returns an iterator that will block waiting for messages, but never
