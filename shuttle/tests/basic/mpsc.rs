@@ -919,3 +919,123 @@ fn receiver_drop_after_store_is_a_separate_step() {
         None,
     );
 }
+
+/// `recv_timeout` times out under Shuttle's time model.
+mod recv_timeout {
+    use super::*;
+    use shuttle::sync::mpsc::RecvTimeoutError;
+    use shuttle::time::{get_time_model, Duration, Instant};
+    use test_log::test;
+
+    #[test]
+    fn times_out_when_nothing_is_sent() {
+        check_dfs(
+            || {
+                let (_tx, rx) = channel::<()>();
+                let start = Instant::now();
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_millis(10)),
+                    Err(RecvTimeoutError::Timeout)
+                );
+                assert_eq!(start.elapsed(), Duration::from_millis(10));
+                assert!(!get_time_model().borrow_mut().advance_to_next_deadline());
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn zero_duration_times_out_at_once() {
+        check_dfs(
+            || {
+                let (_tx, rx) = channel::<()>();
+                assert_eq!(rx.recv_timeout(Duration::ZERO), Err(RecvTimeoutError::Timeout));
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn a_queued_message_is_received_at_once() {
+        check_dfs(
+            || {
+                let (tx, rx) = channel();
+                tx.send(42).unwrap();
+                assert_eq!(rx.recv_timeout(Duration::ZERO), Ok(42));
+            },
+            None,
+        )
+    }
+
+    /// A message sent before the deadline is received, and releases the timer.
+    #[test]
+    fn a_message_before_the_deadline_wins() {
+        check_dfs(
+            || {
+                let (tx, rx) = channel();
+                let sender = thread::spawn(move || tx.send(42).unwrap());
+                assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(42));
+                assert!(!get_time_model().borrow_mut().advance_to_next_deadline());
+                sender.join().unwrap();
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn disconnection_before_the_deadline_wins() {
+        check_dfs(
+            || {
+                let (tx, rx) = channel::<()>();
+                let sender = thread::spawn(move || drop(tx));
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(10)),
+                    Err(RecvTimeoutError::Disconnected)
+                );
+                sender.join().unwrap();
+            },
+            None,
+        )
+    }
+
+    /// A sender that sleeps past the receiver's deadline fires the receiver's timer. Whether the receiver then sees the
+    /// timeout or the message depends on the schedule, and Shuttle explores both.
+    #[test]
+    fn sleeping_sender_races_the_timeout() {
+        let outcomes = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let seen = outcomes.clone();
+        check_dfs(
+            move || {
+                let (tx, rx) = channel();
+                let sender = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = tx.send(42);
+                });
+                let result = rx.recv_timeout(Duration::from_millis(10));
+                assert!(matches!(result, Ok(42) | Err(RecvTimeoutError::Timeout)), "{result:?}");
+                seen.lock().unwrap().insert(result.is_ok());
+                sender.join().unwrap();
+            },
+            None,
+        );
+        assert_eq!(*outcomes.lock().unwrap(), [false, true].into());
+    }
+
+    /// After a timeout, a later message is still received.
+    #[test]
+    fn receives_after_a_timeout() {
+        check_dfs(
+            || {
+                let (tx, rx) = sync_channel(0);
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_millis(10)),
+                    Err(RecvTimeoutError::Timeout)
+                );
+                let sender = thread::spawn(move || tx.send(42).unwrap());
+                assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(42));
+                sender.join().unwrap();
+            },
+            None,
+        )
+    }
+}

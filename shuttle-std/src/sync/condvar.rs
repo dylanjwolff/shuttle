@@ -1,10 +1,12 @@
 use crate::sync::{MutexGuard, ResourceSignature, ResourceType};
+use crate::timed_wait::WaitTimer;
 use assoc::AssocExt;
 use shuttle_engine::current;
 use shuttle_engine::runtime::execution::ExecutionState;
 use shuttle_engine::runtime::task::clock::VectorClock;
 use shuttle_engine::runtime::task::TaskId;
 use shuttle_engine::runtime::thread;
+use shuttle_engine::time::Instant;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{LockResult, PoisonError};
@@ -24,6 +26,8 @@ pub struct Condvar {
 struct CondvarState {
     // TODO: this should be a HashMap but [HashMap::new] is not const
     waiters: Vec<(TaskId, CondvarWaitStatus)>,
+    // The deadlines of the waiters in a timed wait (`wait_timeout`). They sleep rather than block (see `WaitTimer`).
+    deadlines: Vec<(TaskId, Instant)>,
     next_epoch: usize,
 }
 
@@ -121,6 +125,7 @@ impl Condvar {
     pub const fn new() -> Self {
         let state = CondvarState {
             waiters: Vec::new(),
+            deadlines: Vec::new(),
             next_epoch: 0,
         };
 
@@ -132,6 +137,16 @@ impl Condvar {
 
     /// Blocks the current thread until this condition variable receives a notification.
     pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
+        self.wait_inner(guard, None).0
+    }
+
+    /// Waits for a notification, or for `timer` to expire if there is one. Returns the reacquired lock, and whether
+    /// the wait timed out.
+    fn wait_inner<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        timer: Option<WaitTimer>,
+    ) -> (LockResult<MutexGuard<'a, T>>, bool) {
         let me = ExecutionState::me();
 
         // Release the lock, which allows for a switch *before* unlocking, but not after
@@ -148,6 +163,9 @@ impl Condvar {
 
         debug_assert!(<_ as AssocExt<_, _>>::get(&state.waiters, &me).is_none());
         state.waiters.push((me, CondvarWaitStatus::Waiting));
+        if let Some(timer) = &timer {
+            state.deadlines.push((me, timer.deadline()));
+        }
         drop(state);
 
         // If execution teardown unwinds the task from the switch below (see
@@ -156,20 +174,44 @@ impl Condvar {
         struct StopWaitingOnUnwind<'a>(&'a Condvar, TaskId);
         impl Drop for StopWaitingOnUnwind<'_> {
             fn drop(&mut self) {
-                <_ as AssocExt<_, _>>::remove(&mut self.0.state.borrow_mut().waiters, &self.1);
+                let mut state = self.0.state.borrow_mut();
+                <_ as AssocExt<_, _>>::remove(&mut state.waiters, &self.1);
+                <_ as AssocExt<_, _>>::remove(&mut state.deadlines, &self.1);
             }
         }
         let stop_waiting_on_unwind = StopWaitingOnUnwind(self, me);
 
-        // TODO: Condvar::wait should allow for spurious wakeups.
-        ExecutionState::with(|s| s.current_mut().block(false));
-        thread::switch();
+        // Wait until a signal arrives or, in a timed wait, the timer expires. A signal wins if both have happened.
+        let timed_out = loop {
+            match &timer {
+                Some(timer) => {
+                    if timer.expired() {
+                        break true;
+                    }
+                    // Anything may wake a sleeping thread, so it checks again why it woke.
+                    timer.sleep();
+                }
+                // TODO: Condvar::wait should allow for spurious wakeups.
+                None => ExecutionState::with(|s| s.current_mut().block(false)),
+            }
+            thread::switch();
+            let state = self.state.borrow();
+            match <_ as AssocExt<_, _>>::get(&state.waiters, &me) {
+                Some(CondvarWaitStatus::Waiting) => {
+                    assert!(timer.is_some(), "should not have been woken while in Waiting status")
+                }
+                _ => break false,
+            }
+        };
         std::mem::forget(stop_waiting_on_unwind);
 
         // After the context switch, consume whichever signal that woke this thread
         let mut state = self.state.borrow_mut();
-        trace!(waiters=?state.waiters, next_epoch=state.next_epoch, "woken from condvar {:p}", self);
+        trace!(waiters=?state.waiters, next_epoch=state.next_epoch, timed_out, "woken from condvar {:p}", self);
         let my_status = <_ as AssocExt<_, _>>::remove(&mut state.waiters, &me).expect("should be waiting");
+        <_ as AssocExt<_, _>>::remove(&mut state.deadlines, &me);
+        // The lock is reacquired without the timer, which can no longer end the wait.
+        drop(timer);
         match my_status {
             CondvarWaitStatus::Broadcast(clock) => {
                 // Woken by a broadcast, so nothing to do except update the clock
@@ -178,16 +220,24 @@ impl Condvar {
             CondvarWaitStatus::Signal(mut epochs) => {
                 let (epoch, clock) = epochs.pop_front().expect("should be a pending signal");
                 // No other waiter is allowed to be unblocked by the epoch that woke us
-                for (tid, status) in state.waiters.iter_mut() {
+                let CondvarState { waiters, deadlines, .. } = &mut *state;
+                for (tid, status) in waiters.iter_mut() {
                     if let CondvarWaitStatus::Signal(epochs) = status {
                         if let Some(i) = epochs.iter().position(|e| epoch == e.0) {
                             epochs.remove(i);
                             if epochs.is_empty() {
                                 *status = CondvarWaitStatus::Waiting;
                                 // Make the task unrunnable if there are no pending signals that
-                                // could unblock it
-                                // TODO: Condvar::wait should allow for spurious wakeups.
-                                ExecutionState::with(|s| s.get_mut(*tid).block(false));
+                                // could unblock it, unless it is in a timed wait whose timer has
+                                // already fired, and so stays runnable to time out.
+                                match <_ as AssocExt<_, _>>::get(deadlines, tid) {
+                                    // TODO: Condvar::wait should allow for spurious wakeups.
+                                    None => ExecutionState::with(|s| s.get_mut(*tid).block(false)),
+                                    Some(deadline) if Instant::now() < *deadline => {
+                                        ExecutionState::with(|s| s.get_mut(*tid).sleep())
+                                    }
+                                    Some(_) => {}
+                                }
                             }
                         }
                     }
@@ -195,14 +245,14 @@ impl Condvar {
                 // Update the thread's clock with the clock from the notifier
                 ExecutionState::with(|s| s.update_clock(&clock));
             }
-            CondvarWaitStatus::Waiting => panic!("should not have been woken while in Waiting status"),
+            CondvarWaitStatus::Waiting => assert!(timed_out, "should not have been woken while in Waiting status"),
         }
         drop(state);
 
         // Reacquire the lock
         // TODO The context switch involved here might be redundant? The scheduler implicitly chose
         // TODO this thread to win the lock when it ran us after the context switch above.
-        mutex.lock()
+        (mutex.lock(), timed_out)
     }
 
     /// Blocks the current thread until this condition variable receives a notification and the
@@ -218,15 +268,20 @@ impl Condvar {
     }
 
     /// Waits on this condition variable for a notification, timing out after a specified duration.
+    ///
+    /// The timeout follows Shuttle's time model: the wait times out once the model's clock has moved `dur` past the
+    /// start of the wait, which under the default time model happens only when no other thread can run, or on
+    /// [`advance`](shuttle_engine::time::advance). If a notification has also arrived by then, it wins.
     pub fn wait_timeout<'a, T>(
         &self,
         guard: MutexGuard<'a, T>,
-        _dur: Duration,
+        dur: Duration,
     ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
-        // TODO support the timeout case -- this method never times out
-        self.wait(guard)
-            .map(|guard| (guard, WaitTimeoutResult(false)))
-            .map_err(|e| PoisonError::new((e.into_inner(), WaitTimeoutResult(false))))
+        let (guard, timed_out) = self.wait_inner(guard, Some(WaitTimer::start(dur)));
+        let result = WaitTimeoutResult(timed_out);
+        guard
+            .map(|guard| (guard, result))
+            .map_err(|e| PoisonError::new((e.into_inner(), result)))
     }
 
     /// Waits on this condition variable for a notification, timing out after a specified duration.
@@ -235,17 +290,26 @@ impl Condvar {
     /// that the thread will be blocked for roughly no longer than `dur`.
     pub fn wait_timeout_while<'a, T, F>(
         &self,
-        guard: MutexGuard<'a, T>,
-        _dur: Duration,
-        condition: F,
+        mut guard: MutexGuard<'a, T>,
+        dur: Duration,
+        mut condition: F,
     ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)>
     where
         F: FnMut(&mut T) -> bool,
     {
-        // TODO support the timeout case -- this method never times out
-        self.wait_while(guard, condition)
-            .map(|guard| (guard, WaitTimeoutResult(false)))
-            .map_err(|e| PoisonError::new((e.into_inner(), WaitTimeoutResult(false))))
+        // As in std: wait with whatever is left of `dur` until the condition is false, or no time is left. Unlike real
+        // time, the simulated clock may stand still, so no time left includes none at all.
+        let start = Instant::now();
+        loop {
+            if !condition(&mut *guard) {
+                return Ok((guard, WaitTimeoutResult(false)));
+            }
+            let timeout = match dur.checked_sub(start.elapsed()).filter(|left| !left.is_zero()) {
+                Some(timeout) => timeout,
+                None => return Ok((guard, WaitTimeoutResult(true))),
+            };
+            guard = self.wait_timeout(guard, timeout)?.0;
+        }
     }
 
     /// Wakes up one blocked thread on this condvar.

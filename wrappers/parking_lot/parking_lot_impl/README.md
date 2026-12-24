@@ -19,9 +19,11 @@ to compile under the Shuttle feature.
 ## Limitations
 
 Shuttle's `parking_lot` functionality currently covers the `Mutex` and `RwLock` primitives (and
-their guards, including the `Arc`-based and mapped guards). Other `parking_lot` types (for example
-`ReentrantMutex` and `Condvar`), the `*Timed` lock APIs, and recursive read locks
-(`RwLock::read_recursive`) are not yet provided. As in `parking_lot`, guards are `!Send` by default
+their guards, including the `Arc`-based and mapped guards). The timed requests (`try_lock_for`,
+`try_read_until`, `try_upgrade_for`, ...) follow Shuttle's time model, and take a
+`shuttle::time::Instant` rather than a `std::time::Instant`. Other `parking_lot` types (for example
+`ReentrantMutex` and `Condvar`) and recursive read locks (`RwLock::read_recursive`) are not yet
+provided. As in `parking_lot`, guards are `!Send` by default
 and become `Send` (when the data allows) under the `send_guard` feature. If your project needs
 functionality which is not currently supported, please file an issue or, better yet, open a PR to
 contribute the functionality.

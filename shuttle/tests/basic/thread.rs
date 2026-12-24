@@ -1155,3 +1155,86 @@ fn spawn_local_sanity() {
         None,
     );
 }
+
+/// `park_timeout` times out under Shuttle's time model.
+mod park_timeout {
+    use super::*;
+    use shuttle::time::{get_time_model, Duration, Instant};
+    use test_log::test;
+
+    #[test]
+    fn times_out_when_nobody_unparks() {
+        check_dfs(
+            || {
+                let start = Instant::now();
+                thread::park_timeout(Duration::from_millis(10));
+                assert_eq!(start.elapsed(), Duration::from_millis(10));
+                assert!(!get_time_model().borrow_mut().advance_to_next_deadline());
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn zero_duration_returns_at_once() {
+        check_dfs(
+            || {
+                let start = Instant::now();
+                thread::park_timeout(Duration::ZERO);
+                assert_eq!(start.elapsed(), Duration::ZERO);
+            },
+            None,
+        )
+    }
+
+    /// An `unpark` before the deadline ends the park without moving the clock.
+    #[test]
+    fn unpark_before_the_deadline_wins() {
+        check_dfs(
+            || {
+                let flag = Arc::new(AtomicBool::new(false));
+                let parker = {
+                    let flag = flag.clone();
+                    thread::spawn(move || {
+                        let start = Instant::now();
+                        while !flag.load(Ordering::SeqCst) {
+                            thread::park_timeout(Duration::from_secs(10));
+                        }
+                        assert!(start.elapsed() < Duration::from_secs(10));
+                    })
+                };
+                flag.store(true, Ordering::SeqCst);
+                parker.thread().unpark();
+                parker.join().unwrap();
+            },
+            None,
+        )
+    }
+
+    /// The token of an `unpark` before the park is consumed without waiting, as in `park`.
+    #[test]
+    fn available_token_returns_at_once() {
+        check_dfs(
+            || {
+                let start = Instant::now();
+                thread::current().unpark();
+                thread::park_timeout(Duration::from_secs(10));
+                assert_eq!(start.elapsed(), Duration::ZERO);
+            },
+            None,
+        )
+    }
+
+    /// Unlike `park`, threads parked with a timeout don't deadlock.
+    #[test]
+    fn all_threads_parked_with_a_timeout_is_no_deadlock() {
+        check_dfs(
+            || {
+                let thd = thread::spawn(|| thread::park_timeout(Duration::from_millis(10)));
+                thread::park_timeout(Duration::from_millis(20));
+                thd.join().unwrap();
+            },
+            None,
+        )
+    }
+}

@@ -43,7 +43,9 @@
 //! `ONE_READER | UPGRADABLE_BIT` for `WRITER_BIT` in one atomic step and then waiting for readers to
 //! drain: an upgradable reader's view of the data cannot change underneath it while it upgrades.
 
+use crate::timed::{Duration, Instant, acquire_before};
 use shuttle::future::batch_semaphore::{Acquire, BatchSemaphore, Fairness};
+use shuttle::time::{async_sleep, async_sleep_until};
 use std::thread;
 use tracing::trace;
 
@@ -217,5 +219,71 @@ unsafe impl lock_api::RawRwLockUpgradeDowngrade for RawRwLock {
 unsafe impl lock_api::RawRwLockUpgradeFair for RawRwLock {
     unsafe fn unlock_upgradable_fair(&self) {
         self.sem.release(UPGRADABLE_READER);
+    }
+}
+
+unsafe impl lock_api::RawRwLockTimed for RawRwLock {
+    type Duration = Duration;
+    type Instant = Instant;
+
+    fn try_lock_shared_for(&self, timeout: Duration) -> bool {
+        trace!("acquiring parking_lot rwlock {:p} (shared) for {:?}", self, timeout);
+        acquire_before(self.sem.acquire(1), async_sleep(timeout))
+    }
+
+    fn try_lock_shared_until(&self, timeout: Instant) -> bool {
+        trace!("acquiring parking_lot rwlock {:p} (shared) until {:?}", self, timeout);
+        acquire_before(self.sem.acquire(1), async_sleep_until(timeout))
+    }
+
+    fn try_lock_exclusive_for(&self, timeout: Duration) -> bool {
+        trace!("acquiring parking_lot rwlock {:p} (exclusive) for {:?}", self, timeout);
+        acquire_before(self.sem.acquire(MAX_READERS), async_sleep(timeout))
+    }
+
+    fn try_lock_exclusive_until(&self, timeout: Instant) -> bool {
+        trace!(
+            "acquiring parking_lot rwlock {:p} (exclusive) until {:?}",
+            self, timeout
+        );
+        acquire_before(self.sem.acquire(MAX_READERS), async_sleep_until(timeout))
+    }
+}
+
+unsafe impl lock_api::RawRwLockUpgradeTimed for RawRwLock {
+    fn try_lock_upgradable_for(&self, timeout: Duration) -> bool {
+        trace!("acquiring parking_lot rwlock {:p} (upgradable) for {:?}", self, timeout);
+        acquire_before(self.sem.acquire_bypassable(UPGRADABLE_READER), async_sleep(timeout))
+    }
+
+    fn try_lock_upgradable_until(&self, timeout: Instant) -> bool {
+        trace!(
+            "acquiring parking_lot rwlock {:p} (upgradable) until {:?}",
+            self, timeout
+        );
+        acquire_before(
+            self.sem.acquire_bypassable(UPGRADABLE_READER),
+            async_sleep_until(timeout),
+        )
+    }
+
+    unsafe fn try_upgrade_for(&self, timeout: Duration) -> bool {
+        trace!(
+            "upgrading parking_lot rwlock {:p} (upgradable -> exclusive) for {:?}",
+            self, timeout
+        );
+        // If the upgrade times out, the upgradable lock is still held (see `BatchSemaphore::upgrade`).
+        acquire_before(self.sem.upgrade(UPGRADABLE_READER, MAX_READERS), async_sleep(timeout))
+    }
+
+    unsafe fn try_upgrade_until(&self, timeout: Instant) -> bool {
+        trace!(
+            "upgrading parking_lot rwlock {:p} (upgradable -> exclusive) until {:?}",
+            self, timeout
+        );
+        acquire_before(
+            self.sem.upgrade(UPGRADABLE_READER, MAX_READERS),
+            async_sleep_until(timeout),
+        )
     }
 }

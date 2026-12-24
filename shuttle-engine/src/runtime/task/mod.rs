@@ -913,6 +913,16 @@ impl Task {
     /// without consuming the token"). Returns true if the execution should switch to a different
     /// task (e.g., if the token was unavailable).
     pub fn park(&mut self) -> bool {
+        self.park_with(|task| task.block(true))
+    }
+
+    /// Like [`Task::park`], for a park with a timeout (`thread::park_timeout`): if the token is unavailable, the task
+    /// sleeps rather than blocks, so that the waker of its timer can wake it, as can `unpark`.
+    pub fn park_sleeping(&mut self) -> bool {
+        self.park_with(Task::sleep)
+    }
+
+    fn park_with(&mut self, wait: impl FnOnce(&mut Self)) -> bool {
         assert!(
             !self.park_state.blocked_in_park,
             "task cannot park while already parked"
@@ -924,7 +934,7 @@ impl Task {
             false
         } else {
             self.park_state.blocked_in_park = true;
-            self.block(true);
+            wait(self);
             true
         }
     }
@@ -933,8 +943,8 @@ impl Task {
     pub fn unpark(&mut self) {
         if self.park_state.blocked_in_park {
             assert!(
-                self.blocked() && self.can_spuriously_wakeup(),
-                "parked tasks should be blocked"
+                (self.blocked() && self.can_spuriously_wakeup()) || self.sleeping(),
+                "parked tasks should be blocked, or sleeping in a park with a timeout"
             );
             assert!(
                 !self.park_state.token_available,

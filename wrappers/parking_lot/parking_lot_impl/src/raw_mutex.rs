@@ -5,7 +5,9 @@
 //! generic `lock_api` types specialised to this raw lock (see [`crate::Mutex`]), exactly how the
 //! real `parking_lot` crate layers its `Mutex` on top of `lock_api`.
 
+use crate::timed::{Duration, Instant, acquire_before};
 use shuttle::future::batch_semaphore::{BatchSemaphore, Fairness};
+use shuttle::time::{async_sleep, async_sleep_until};
 use std::thread;
 use tracing::trace;
 
@@ -62,5 +64,20 @@ unsafe impl lock_api::RawMutexFair for RawMutex {
     unsafe fn unlock_fair(&self) {
         trace!("fair-releasing parking_lot mutex {:p}", self);
         self.semaphore.release(1);
+    }
+}
+
+unsafe impl lock_api::RawMutexTimed for RawMutex {
+    type Duration = Duration;
+    type Instant = Instant;
+
+    fn try_lock_for(&self, timeout: Duration) -> bool {
+        trace!("acquiring parking_lot mutex {:p} for {:?}", self, timeout);
+        acquire_before(self.semaphore.acquire(1), async_sleep(timeout))
+    }
+
+    fn try_lock_until(&self, timeout: Instant) -> bool {
+        trace!("acquiring parking_lot mutex {:p} until {:?}", self, timeout);
+        acquire_before(self.semaphore.acquire(1), async_sleep_until(timeout))
     }
 }
