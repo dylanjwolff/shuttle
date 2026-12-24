@@ -24,6 +24,7 @@ mod mutex;
 mod raw_mutex;
 mod raw_rwlock;
 mod rwlock;
+mod timed;
 
 // The marker that determines whether lock guards are `Send`, defined once here and referenced as
 // `crate::GuardMarker` by both raw lock impls (mirroring `parking_lot`'s own `lib.rs`). It gates

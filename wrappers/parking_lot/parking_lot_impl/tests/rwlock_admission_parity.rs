@@ -19,8 +19,8 @@
 //! list when the model is fixed.
 //!
 //! Run with `--nocapture` to see the full table. `rwlock_transition_parity` covers upgrades and
-//! downgrades by the main task. Neither table covers `read_recursive` or the timed requests, because
-//! this crate does not implement `RawRwLockRecursive` or `RawRwLockTimed`.
+//! downgrades by the main task. Neither table covers `read_recursive`, which this crate does not
+//! implement (`RawRwLockRecursive`), or the timed requests, which `tests/timed.rs` covers.
 
 // Each test crate uses only part of the shared module.
 #[allow(dead_code)]
